@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"io"
 	"math"
 	"net"
 	"net/http"
@@ -118,13 +119,28 @@ func (c *listenerConn) Close() error {
 	return err
 }
 
+// peerCloseConn records whether the other side has closed the connection.
+type peerCloseConn struct {
+	net.Conn
+	peerClosed atomic.Bool
+}
+
+func (c *peerCloseConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if errors.Is(err, io.EOF) {
+		c.peerClosed.Store(true)
+	}
+	return n, err
+}
+
 func grpcClientConn(ctx context.Context, conn net.Conn, opts map[string][]string) (context.Context, *grpc.ClientConn, error) {
+	pc := &peerCloseConn{Conn: conn}
 	var dialCount atomic.Int64
 	dialer := grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
 		if c := dialCount.Add(1); c > 1 {
 			return nil, errors.New("session connection cannot be re-established")
 		}
-		return conn, nil
+		return pc, nil
 	})
 
 	dialOpts := []grpc.DialOption{
@@ -151,12 +167,12 @@ func grpcClientConn(ctx context.Context, conn net.Conn, opts map[string][]string
 	}
 
 	ctx, cancel := context.WithCancelCause(ctx)
-	go monitorHealth(ctx, conn, cc, cancel, healthCheckConfigFromHeaders(http.Header(opts)))
+	go monitorHealth(ctx, pc, cc, cancel, healthCheckConfigFromHeaders(http.Header(opts)))
 
 	return ctx, cc, nil
 }
 
-func monitorHealth(ctx context.Context, conn net.Conn, cc *grpc.ClientConn, cancelConn func(error), cfg healthCheckConfig) {
+func monitorHealth(ctx context.Context, conn *peerCloseConn, cc *grpc.ClientConn, cancelConn func(error), cfg healthCheckConfig) {
 	closed := false
 	closeConn := func(err error) {
 		if closed {
@@ -218,14 +234,20 @@ func monitorHealth(ctx context.Context, conn net.Conn, cc *grpc.ClientConn, canc
 				}
 				consecutiveFailures++
 				consecutiveSuccessful = 0
+				// The checks are bound to fail once the client has gone away,
+				// which is how a session normally ends.
+				warnLevel, errorLevel := logrus.WarnLevel, logrus.ErrorLevel
+				if conn.peerClosed.Load() {
+					warnLevel, errorLevel = logrus.DebugLevel, logrus.DebugLevel
+				}
 				if consecutiveFailures >= cfg.failureThreshold {
 					err = errors.Wrap(err, "session healthcheck failed fatally")
-					bklog.G(ctx).WithError(err).Error("healthcheck failed fatally")
+					bklog.G(ctx).WithError(err).Log(errorLevel, "healthcheck failed fatally")
 					closeConn(err)
 					return
 				}
 
-				bklog.G(ctx).WithError(err).WithFields(logFields).Warn("healthcheck failed")
+				bklog.G(ctx).WithError(err).WithFields(logFields).Log(warnLevel, "healthcheck failed")
 			} else {
 				consecutiveSuccessful++
 				if consecutiveFailures > 0 && consecutiveSuccessful >= cfg.successResetThreshold {

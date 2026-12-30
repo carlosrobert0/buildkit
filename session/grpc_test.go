@@ -4,11 +4,15 @@ import (
 	"context"
 	"io"
 	"net"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/moby/buildkit/util/bklog"
 	"github.com/pkg/errors"
+	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/connectivity"
@@ -20,7 +24,10 @@ import (
 func TestSessionDisconnectCleanup(t *testing.T) {
 	t.Parallel()
 
-	ctx, cancel := context.WithCancelCause(t.Context())
+	logger, logs := newLogRecorder()
+	logger.SetLevel(logrus.DebugLevel)
+
+	ctx, cancel := context.WithCancelCause(bklog.WithLogger(t.Context(), logrus.NewEntry(logger)))
 	defer cancel(context.Canceled)
 	manager, err := NewManager()
 	require.NoError(t, err)
@@ -72,6 +79,49 @@ func TestSessionDisconnectCleanup(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return cc.GetState() == connectivity.Shutdown
 	}, 5*time.Second, 10*time.Millisecond)
+
+	// A client that goes away is the normal end of a session.
+	for _, e := range logs.all() {
+		require.Greater(t, e.Level, logrus.WarnLevel, e.Message)
+	}
+}
+
+func TestSessionHealthCheckFailureLogged(t *testing.T) {
+	t.Parallel()
+
+	logger, logs := newLogRecorder()
+	ctx, cancel := context.WithCancelCause(bklog.WithLogger(t.Context(), logrus.NewEntry(logger)))
+	defer cancel(context.Canceled)
+	manager, err := NewManager()
+	require.NoError(t, err)
+
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	defer serverConn.Close()
+	// Without a health service the checks fail while the connection stays open.
+	server := grpc.NewServer()
+	defer server.Stop()
+	go serve(ctx, server, serverConn)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- manager.HandleConn(ctx, clientConn, map[string][]string{
+			headerSessionID:                  {"unhealthy-test"},
+			headerSessionHealthCustomTimeout: {"1000"},
+		})
+	}()
+
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("session handler did not exit after failed health check")
+	}
+	entries := logs.all()
+	require.NotEmpty(t, entries)
+	last := entries[len(entries)-1]
+	require.Equal(t, logrus.ErrorLevel, last.Level)
+	require.Equal(t, "healthcheck failed fatally", last.Message)
 }
 
 // A stream the session's handler does not read must push back on the sender,
@@ -160,4 +210,32 @@ func TestServeAppliesFlowControl(t *testing.T) {
 	require.NoError(t, stream.RecvMsg(&received))
 	require.EqualValues(t, total, received.Value)
 	require.ErrorIs(t, stream.RecvMsg(&received), io.EOF)
+}
+
+type logRecorder struct {
+	mu      sync.Mutex
+	entries []logrus.Entry
+}
+
+func newLogRecorder() (*logrus.Logger, *logRecorder) {
+	r := &logRecorder{}
+	logger := logrus.New()
+	logger.SetOutput(io.Discard)
+	logger.AddHook(r)
+	return logger, r
+}
+
+func (r *logRecorder) Levels() []logrus.Level { return logrus.AllLevels }
+
+func (r *logRecorder) Fire(e *logrus.Entry) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.entries = append(r.entries, *e)
+	return nil
+}
+
+func (r *logRecorder) all() []logrus.Entry {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.entries)
 }
